@@ -10,6 +10,7 @@ namespace GleeBug
         lpStartAddress(ptr(lpStartAddress)),
         isSingleStepping(false),
         isInternalStepping(false),
+        clearTrapAfterInternal(false),
         cbInternalStep(nullptr)
     {
     }

@@ -20,6 +20,8 @@ namespace GleeBug
         StepCallbackVector stepCallbacks;
         bool isSingleStepping;
         bool isInternalStepping;
+        // Set only when an API-trace re-arm had to fall back to StepInternal.
+        bool clearTrapAfterInternal = false;
         StepCallback cbInternalStep;
 
         /**

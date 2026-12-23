@@ -778,10 +778,20 @@ public:
     {
         if(!mProcess)
             return false;
-        return mProcess->SetBreakpoint(bpxAddress, [bpxCallBack](const BreakpointInfo &)
+        if(!mProcess->SetBreakpoint(bpxAddress, [bpxCallBack](const BreakpointInfo &)
         {
             (BPCALLBACK(bpxCallBack))();
-        }, (bpxType & UE_SINGLESHOOT) == UE_SINGLESHOOT);
+        }, (bpxType & UE_SINGLESHOOT) == UE_SINGLESHOOT))
+            return false;
+        // API trace sets this so a hit does not single-step the stub.
+        if(bpxType & UE_BREAKPOINT_NO_TRAP)
+        {
+            std::lock_guard<std::recursive_mutex> lock(mProcess->breakpointMutex);
+            auto found = mProcess->breakpoints.find({ BreakpointType::Software, bpxAddress });
+            if(found != mProcess->breakpoints.end())
+                found->second.rearmWithoutTrap = true;
+        }
+        return true;
     }
 
     bool DeleteBPX(ULONG_PTR bpxAddress)

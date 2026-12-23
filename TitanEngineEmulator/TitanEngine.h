@@ -165,6 +165,8 @@
 
 #define UE_BREAKPOINT 0
 #define UE_SINGLESHOOT 1
+// Re-arm without EFLAGS.TF. Software-breakpoint re-arm otherwise single-steps.
+#define UE_BREAKPOINT_NO_TRAP 0x01000000
 #define UE_HARDWARE 2
 #define UE_MEMORY 3
 #define UE_MEMORY_READ 4

@@ -86,6 +86,11 @@ namespace GleeBug
     {
         ptr address;
         bool singleshoot;
+        // API trace: execute one instruction via a one-shot breakpoint, not TF.
+        // A trap flag on an ntdll syscall stub storms STATUS_SINGLE_STEP at NtTraceEvent.
+        bool rearmWithoutTrap = false;
+        // One-shot planted by rearmWithoutTrap. Do not StepInternal (that sets TF).
+        bool skipTrapStep = false;
         BreakpointType type;
         BreakpointInternalInfo internal;
     };

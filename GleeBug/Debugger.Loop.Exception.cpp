@@ -1,8 +1,61 @@
 #include "Debugger.h"
 #include "Debugger.Thread.Registers.h"
+#include "Zydis/Zydis.h"
 
 namespace GleeBug
 {
+    // Plant a one-shot at the next instruction so the traced API's int3 can be
+    // restored without StepInternal (which sets EFLAGS.TF, bit 0x100).
+    static bool armWithoutTrap(Process* process, Thread* thread, const BreakpointInfo & info)
+    {
+        unsigned char data[16];
+        if(!process->MemReadSafe(info.address, data, sizeof(data)))
+            return false;
+        Registers registers(thread->hThread, CONTEXT_CONTROL);
+#ifdef _WIN64
+        auto mode = registers.Is32BitMode() ? ZYDIS_MACHINE_MODE_LONG_COMPAT_32 : ZYDIS_MACHINE_MODE_LONG_64;
+#else
+        auto mode = ZYDIS_MACHINE_MODE_LEGACY_32;
+#endif
+        ZydisDisassembledInstruction instruction;
+        if(!ZYAN_SUCCESS(ZydisDisassembleIntel(mode, info.address, data, sizeof(data), &instruction)) || !instruction.info.length)
+            return false;
+        switch(instruction.info.meta.category)
+        {
+        case ZYDIS_CATEGORY_CALL:
+        case ZYDIS_CATEGORY_COND_BR:
+        case ZYDIS_CATEGORY_UNCOND_BR:
+        case ZYDIS_CATEGORY_RET:
+            return false;
+        default:
+            break;
+        }
+        if(instruction.info.mnemonic == ZYDIS_MNEMONIC_SYSENTER)
+            return false;
+        if((instruction.info.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPZ | ZYDIS_ATTRIB_HAS_REPNZ)) != 0)
+            return false;
+        ptr next = info.address + instruction.info.length;
+        if(next == info.address)
+            return false;
+        ptr origin = info.address;
+        if(!process->SetBreakpoint(next, [process, origin](const BreakpointInfo &)
+        {
+            std::lock_guard<std::recursive_mutex> lock(process->breakpointMutex);
+            auto found = process->breakpoints.find({ BreakpointType::Software, origin });
+            if(found == process->breakpoints.end())
+                return;
+            const auto & bp = found->second;
+            if(process->MemWriteUnsafe(origin, bp.internal.software.newbytes, bp.internal.software.size))
+                FlushInstructionCache(process->hProcess, nullptr, 0);
+        }, true, SoftwareType::ShortInt3))
+            return false;
+        auto planted = process->breakpoints.find({ BreakpointType::Software, next });
+        if(planted == process->breakpoints.end())
+            return false;
+        planted->second.skipTrapStep = true;
+        return true;
+    }
+
     void Debugger::exceptionBreakpoint(const EXCEPTION_RECORD & exceptionRecord, const bool firstChance)
     {
         std::unique_lock<std::recursive_mutex> lock(mProcess->breakpointMutex);
@@ -51,23 +104,38 @@ namespace GleeBug
             mContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
             return;
         }
-        mProcess->StepInternal([this, info]()
+        // API trace (rearmWithoutTrap) must not set TF. StepInternal is the
+        // single-step used to re-arm every other software breakpoint; on an
+        // ntdll syscall stub that trap flag becomes a STATUS_SINGLE_STEP storm
+        // at NtTraceEvent. A one-shot at the next instruction re-arms instead.
+        if(info.skipTrapStep || (info.rearmWithoutTrap && mThread && armWithoutTrap(mProcess, mThread, info)))
         {
-            std::lock_guard<std::recursive_mutex> lock(mProcess->breakpointMutex);
-
-            //only restore the bytes if the breakpoint still exists
-            auto foundBreakpoint = mProcess->breakpoints.find({ BreakpointType::Software, info.address });
-            if(foundBreakpoint != mProcess->breakpoints.end())
+            FlushInstructionCache(mProcess->hProcess, nullptr, 0);
+            if(mThread)
+                Registers(mThread->hThread, CONTEXT_CONTROL).TrapFlag = false;
+        }
+        else
+        {
+            if(info.rearmWithoutTrap && mThread)
+                mThread->clearTrapAfterInternal = true;
+            mProcess->StepInternal([this, info]()
             {
-                if(!mProcess->MemWriteUnsafe(info.address, info.internal.software.newbytes, info.internal.software.size))
+                std::lock_guard<std::recursive_mutex> lock(mProcess->breakpointMutex);
+
+                //only restore the bytes if the breakpoint still exists
+                auto foundBreakpoint = mProcess->breakpoints.find({ BreakpointType::Software, info.address });
+                if(foundBreakpoint != mProcess->breakpoints.end())
                 {
-                    //failed to restore breakpoint byte, remove from maps to stay consistent
-                    mProcess->softwareBreakpointReferences.erase(info.address);
-                    mProcess->breakpoints.erase(foundBreakpoint);
-                    mProcess->breakpointCallbacks.erase({ BreakpointType::Software, info.address });
+                    if(!mProcess->MemWriteUnsafe(info.address, info.internal.software.newbytes, info.internal.software.size))
+                    {
+                        //failed to restore breakpoint byte, remove from maps to stay consistent
+                        mProcess->softwareBreakpointReferences.erase(info.address);
+                        mProcess->breakpoints.erase(foundBreakpoint);
+                        mProcess->breakpointCallbacks.erase({ BreakpointType::Software, info.address });
+                    }
                 }
-            }
-        });
+            });
+        }
 
         BreakpointCallback breakpointCallback;
         auto foundCallback = mProcess->breakpointCallbacks.find({ BreakpointType::Software, info.address });
@@ -94,6 +162,12 @@ namespace GleeBug
             //set internal status
             mThread->isInternalStepping = false;
             mContinueStatus = DBG_CONTINUE;
+            // API-trace fallback only. Leave every other single-step alone.
+            if(mThread->clearTrapAfterInternal)
+            {
+                mThread->clearTrapAfterInternal = false;
+                Registers(mThread->hThread, CONTEXT_CONTROL).TrapFlag = false;
+            }
 
             mThread->cbInternalStep();
         }
